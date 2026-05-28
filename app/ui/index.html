@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>agent-replay-lab console</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #18202a;
+      --muted: #617083;
+      --line: #d8dee7;
+      --panel: #ffffff;
+      --band: #f4f7fb;
+      --accent: #0f766e;
+      --warn: #b45309;
+      --ok: #15803d;
+      --bad: #b91c1c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: var(--ink);
+      background: var(--band);
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      gap: 24px;
+      align-items: center;
+      padding: 18px 24px;
+      border-bottom: 1px solid var(--line);
+      background: #ffffff;
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+    h1 { font-size: 18px; margin: 0; font-weight: 700; }
+    main {
+      display: grid;
+      grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+      gap: 18px;
+      padding: 18px;
+    }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    h2 { font-size: 14px; margin: 0 0 12px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 6px; }
+    input, textarea {
+      width: 100%;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font: inherit;
+      background: #fff;
+      color: var(--ink);
+    }
+    textarea { resize: vertical; min-height: 96px; }
+    button {
+      border: 0;
+      border-radius: 6px;
+      padding: 10px 12px;
+      background: var(--accent);
+      color: white;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #334155;
+    }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row > * { flex: 1; }
+    .actions { margin-top: 14px; display: flex; gap: 10px; }
+    .status-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(120px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .metric {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .metric span { display: block; color: var(--muted); font-size: 12px; }
+    .metric strong { display: block; margin-top: 6px; font-size: 16px; }
+    .split { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .list { display: grid; gap: 10px; }
+    .item {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+      background: #fff;
+    }
+    .meta { color: var(--muted); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      padding: 3px 8px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #e2e8f0;
+      color: #334155;
+      margin-right: 6px;
+    }
+    .pill.planned { background: #fef3c7; color: var(--warn); }
+    .pill.replayed { background: #dcfce7; color: var(--ok); }
+    .pill.bad { background: #fee2e2; color: var(--bad); }
+    pre {
+      overflow: auto;
+      max-height: 420px;
+      padding: 12px;
+      background: #0f172a;
+      color: #dbeafe;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    a { color: var(--accent); font-weight: 700; text-decoration: none; }
+    @media (max-width: 960px) {
+      main, .split { grid-template-columns: 1fr; }
+      .status-grid { grid-template-columns: repeat(2, minmax(120px, 1fr)); }
+      header { align-items: flex-start; flex-direction: column; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>agent-replay-lab operations console</h1>
+      <div class="meta">Replayable autonomous agent runtime for yield and factory investigations</div>
+    </div>
+    <div class="row" style="min-width: 320px">
+      <input id="apiKey" type="password" value="dev-api-key" aria-label="API key" />
+      <button class="secondary" id="refreshBtn">Refresh</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="list">
+      <section>
+        <h2>Run Investigation</h2>
+        <label for="query">Question</label>
+        <textarea id="query">Analyze yield excursion for tool T123 for last 24 hours</textarea>
+        <label for="userId">User ID</label>
+        <input id="userId" value="demo-user" />
+        <div class="actions">
+          <button id="askBtn">Run</button>
+          <button class="secondary" id="demoBtn">Replay Demo</button>
+        </div>
+      </section>
+
+      <section>
+        <h2>Create Schedule</h2>
+        <label for="scheduleQuery">Scheduled Query</label>
+        <textarea id="scheduleQuery">Analyze yield excursion for tool T123 for last 24 hours</textarea>
+        <div class="row">
+          <div>
+            <label for="scheduleId">Schedule ID</label>
+            <input id="scheduleId" value="high-risk-tool-health" />
+          </div>
+          <div>
+            <label for="everyMinutes">Every Minutes</label>
+            <input id="everyMinutes" type="number" min="1" value="30" />
+          </div>
+        </div>
+        <div class="actions"><button id="scheduleBtn">Create</button></div>
+      </section>
+
+      <section>
+        <h2>Last Response</h2>
+        <pre id="lastResponse">{}</pre>
+      </section>
+    </div>
+
+    <div>
+      <div class="status-grid">
+        <div class="metric"><span>API</span><strong id="apiStatus">checking</strong></div>
+        <div class="metric"><span>Postgres</span><strong id="pgStatus">checking</strong></div>
+        <div class="metric"><span>Redis</span><strong id="redisStatus">checking</strong></div>
+        <div class="metric"><span>Templates</span><strong id="templateCount">0</strong></div>
+      </div>
+
+      <div class="split">
+        <section>
+          <h2>Recent Executions</h2>
+          <div id="executions" class="list"></div>
+        </section>
+        <section>
+          <h2>Workflow Templates</h2>
+          <div id="workflows" class="list"></div>
+        </section>
+      </div>
+
+      <section style="margin-top: 18px">
+        <h2>Monitoring</h2>
+        <div class="row">
+          <a href="/metrics" target="_blank">Prometheus metrics</a>
+          <a href="/ready" target="_blank">Readiness JSON</a>
+          <a href="/docs" target="_blank">OpenAPI docs</a>
+        </div>
+        <div id="schedules" class="list" style="margin-top: 12px"></div>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    function headers() {
+      return { "content-type": "application/json", "x-api-key": $("apiKey").value };
+    }
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, { ...options, headers: { ...headers(), ...(options.headers || {}) } });
+      const text = await response.text();
+      let data;
+      try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+      if (!response.ok) throw new Error(data.detail || response.statusText);
+      return data;
+    }
+
+    function renderJson(id, value) {
+      $(id).textContent = JSON.stringify(value, null, 2);
+    }
+
+    function item(html) {
+      const div = document.createElement("div");
+      div.className = "item";
+      div.innerHTML = html;
+      return div;
+    }
+
+    async function refresh() {
+      try {
+        const ready = await fetch("/ready").then((r) => r.json());
+        $("apiStatus").textContent = ready.status;
+        $("pgStatus").textContent = ready.postgres ? "connected" : "fallback";
+        $("redisStatus").textContent = ready.redis ? "connected" : "fallback";
+      } catch {
+        $("apiStatus").textContent = "offline";
+        $("apiStatus").className = "pill bad";
+      }
+
+      try {
+        const wf = await api("/workflows", { method: "POST" });
+        $("templateCount").textContent = wf.workflows.length;
+        $("workflows").replaceChildren(...wf.workflows.map((w) => item(`
+          <div><strong>${w.workflow_type}</strong></div>
+          <div class="meta">${w.workflow_id}</div>
+          <div class="meta">${w.canonical_intent}</div>
+          <div class="meta">success=${w.success_count} failure=${w.failure_count} steps=${w.steps.length}</div>
+        `)));
+      } catch (error) {
+        $("workflows").replaceChildren(item(`<span class="pill bad">error</span>${error.message}`));
+      }
+
+      try {
+        const ex = await api("/executions");
+        $("executions").replaceChildren(...ex.executions.map((e) => item(`
+          <div><span class="pill ${e.mode}">${e.mode}</span><strong>${e.summary || "completed"}</strong></div>
+          <div class="meta">${e.request_id}</div>
+          <div class="meta">${e.workflow_id} | similarity=${e.similarity_score}</div>
+          <div class="meta">${JSON.stringify(e.bound_params)}</div>
+        `)));
+      } catch (error) {
+        $("executions").replaceChildren(item(`<span class="pill bad">error</span>${error.message}`));
+      }
+
+      try {
+        const schedules = await api("/schedules");
+        $("schedules").replaceChildren(...schedules.schedules.map((s) => item(`
+          <div><strong>${s.schedule_id}</strong> <span class="pill">${s.status}</span></div>
+          <div class="meta">every ${s.every_minutes} minutes | ${s.query}</div>
+          <div class="meta">${s.note || ""}</div>
+        `)));
+      } catch {
+        $("schedules").replaceChildren();
+      }
+    }
+
+    async function runAsk(query, userId) {
+      const data = await api("/ask", {
+        method: "POST",
+        body: JSON.stringify({ query, user_id: userId })
+      });
+      renderJson("lastResponse", data);
+      await refresh();
+      return data;
+    }
+
+    $("askBtn").addEventListener("click", async () => {
+      try {
+        $("askBtn").disabled = true;
+        await runAsk($("query").value, $("userId").value);
+      } catch (error) {
+        renderJson("lastResponse", { error: error.message });
+      } finally {
+        $("askBtn").disabled = false;
+      }
+    });
+
+    $("demoBtn").addEventListener("click", async () => {
+      try {
+        $("demoBtn").disabled = true;
+        await runAsk("Analyze yield excursion for tool T123 for last 24 hours", "ui-demo");
+        await runAsk("Analyze yield excursion for tool T456 for last 7 days", "ui-demo");
+      } catch (error) {
+        renderJson("lastResponse", { error: error.message });
+      } finally {
+        $("demoBtn").disabled = false;
+      }
+    });
+
+    $("scheduleBtn").addEventListener("click", async () => {
+      try {
+        const data = await api("/schedule", {
+          method: "POST",
+          body: JSON.stringify({
+            schedule_id: $("scheduleId").value,
+            every_minutes: Number($("everyMinutes").value),
+            query: $("scheduleQuery").value,
+            user_id: $("userId").value
+          })
+        });
+        renderJson("lastResponse", data);
+        await refresh();
+      } catch (error) {
+        renderJson("lastResponse", { error: error.message });
+      }
+    });
+
+    $("refreshBtn").addEventListener("click", refresh);
+    refresh();
+    setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

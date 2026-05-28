@@ -1,0 +1,17 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.benchmarks/
+*.egg-info/
+
+ui-react/node_modules/
+ui-react/dist/
+ui-react/react-ui-*.png
+
+.DS_Store
+Thumbs.db
