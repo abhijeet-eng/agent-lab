@@ -38,6 +38,7 @@ class YieldInvestigationWorkflow:
     @workflow.run
     async def run(self, execution: ExecutionRequest) -> dict[str, Any]:
         step_outputs: dict[str, Any] = {}
+        executed_steps: list[dict[str, Any]] = []
         retry_policy = RetryPolicy(maximum_attempts=3)
         for step in execution.workflow.steps:
             params = resolve_params(step.params, execution.bound_params, step_outputs)
@@ -48,10 +49,19 @@ class YieldInvestigationWorkflow:
                 retry_policy=retry_policy,
             )
             step_outputs[step.name] = output
+            executed_steps.append(
+                {
+                    "name": step.name,
+                    "tool": step.tool,
+                    "params": params,
+                    "output": output,
+                }
+            )
         return {
             "workflow_id": execution.workflow.workflow_id,
             "request_id": execution.request_id,
             "steps": step_outputs,
+            "executed_steps": executed_steps,
             "summary": step_outputs.get("summarize_findings", {}).get("summary", "Workflow completed."),
             "recommendation": step_outputs.get("summarize_findings", {}).get("recommendation"),
         }

@@ -90,6 +90,8 @@ class ReplayDecider:
     ) -> list[str]:
         template_contract = self.contracts.from_template(template)
         failed: list[str] = []
+        if template.approval_state != "active":
+            failed.append("workflow_approval_state")
         if request_contract.workflow_type != template_contract.workflow_type:
             failed.append("workflow_type")
         if request_contract.intent_class != template_contract.intent_class:
@@ -110,7 +112,7 @@ class ReplayDecider:
             failed.append("risk_tier")
         for tool, required_version in template_contract.tool_version_policy.items():
             actual_version = template.tool_versions.get(tool)
-            if actual_version and actual_version != required_version:
+            if actual_version != required_version:
                 failed.append("tool_version_policy")
                 break
         return failed

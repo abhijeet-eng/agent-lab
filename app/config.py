@@ -5,6 +5,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_env: str = "local"
     api_key: str = "dev-api-key"
+    strict_runtime: bool = False
+    allow_direct_executor_fallback: bool = True
+    auto_approve_local_workflows: bool = True
+    enable_prompt_classifier: bool = False
+    max_concurrent_runs_per_tenant: int = 5
 
     llm_provider: str = "openai"
     openai_api_key: str | None = None
@@ -28,6 +33,10 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @property
+    def production_mode(self) -> bool:
+        return self.strict_runtime or self.app_env.lower() in {"prod", "production"}
 
 
 @lru_cache

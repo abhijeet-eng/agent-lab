@@ -30,6 +30,8 @@ type AskResponse = {
   similarity_score: number;
   bound_params: Record<string, unknown>;
   result: Record<string, unknown> & { summary?: string; recommendation?: string };
+  run_status?: string;
+  quality_report?: Record<string, unknown>;
 };
 
 type Ready = {
@@ -39,6 +41,9 @@ type Ready = {
   temporal_mode: string;
   llm_provider: string;
   llm_model: string;
+  production_mode: boolean;
+  strict_runtime: boolean;
+  allow_direct_executor_fallback: boolean;
 };
 
 type Runtime = {
@@ -52,6 +57,11 @@ type Runtime = {
   temporal_task_queue: string;
   langfuse_enabled: boolean;
   otel_enabled: boolean;
+  production_mode: boolean;
+  strict_runtime: boolean;
+  allow_direct_executor_fallback: boolean;
+  auto_approve_local_workflows: boolean;
+  max_concurrent_runs_per_tenant: number;
 };
 
 type WorkflowTemplate = {
@@ -65,6 +75,11 @@ type WorkflowTemplate = {
   tool_versions: Record<string, string>;
   validation_rules: Record<string, unknown>;
   replay_contract?: Record<string, unknown>;
+  approval_state: "draft" | "approved" | "active" | "deprecated" | "blocked";
+  approved_by?: string;
+  approved_at?: string;
+  policy_version?: string;
+  review_notes?: string;
 };
 
 type Execution = {
@@ -121,6 +136,31 @@ type QueryArtifact = Record<string, unknown> & {
   events?: Array<{ event_type: string; data: Record<string, unknown> }>;
 };
 
+type RunRecord = {
+  request_id: string;
+  status: string;
+  query: string;
+  user_id: string;
+  tenant_id: string;
+  trace_id?: string;
+  workflow_id?: string;
+  mode?: "planned" | "replayed";
+  blocked_reason?: string;
+  failed_gates?: string[];
+  recovery_guidance?: string;
+  quality_report?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  updated_at?: string;
+};
+
+type RunEvent = {
+  request_id: string;
+  sequence: number;
+  event_type: string;
+  data: Record<string, unknown>;
+  created_at: string;
+};
+
 type ChatMessage = {
   role: "user" | "assistant" | "system";
   text: string;
@@ -141,6 +181,7 @@ type Snapshot = {
   audit: AuditEvent[];
   memory?: MemoryData;
   queries: QuerySummary[];
+  runs: RunRecord[];
   metrics: string;
 };
 
@@ -150,6 +191,7 @@ const emptySnapshot: Snapshot = {
   schedules: [],
   audit: [],
   queries: [],
+  runs: [],
   metrics: ""
 };
 
@@ -175,6 +217,8 @@ function App() {
   const [lastResponse, setLastResponse] = React.useState<AskResponse | Record<string, unknown>>({});
   const [selectedWorkflow, setSelectedWorkflow] = React.useState<WorkflowTemplate | null>(null);
   const [selectedQuery, setSelectedQuery] = React.useState<QueryArtifact | null>(null);
+  const [selectedRun, setSelectedRun] = React.useState<RunRecord | null>(null);
+  const [selectedRunEvents, setSelectedRunEvents] = React.useState<RunEvent[]>([]);
   const [chatMessages, setChatMessages] = React.useState<ChatMessage[]>([
     {
       role: "assistant",
@@ -209,7 +253,7 @@ function App() {
   const refresh = React.useCallback(async () => {
     try {
       localStorage.setItem("agentReplayApiKey", apiKey);
-      const [ready, runtime, workflows, executions, schedules, audit, memory, queries, metrics] = await Promise.all([
+      const [ready, runtime, workflows, executions, schedules, audit, memory, queries, runs, metrics] = await Promise.all([
         fetch("/ready").then((r) => r.json() as Promise<Ready>),
         request<Runtime>("/runtime"),
         request<{ workflows: WorkflowTemplate[] }>("/workflows", { method: "POST" }),
@@ -218,6 +262,7 @@ function App() {
         request<{ events: AuditEvent[] }>("/audit"),
         request<MemoryData>("/memory"),
         request<{ queries: QuerySummary[] }>("/queries"),
+        request<{ runs: RunRecord[] }>("/runs"),
         fetch("/metrics").then((r) => r.text())
       ]);
       setSnapshot({
@@ -229,6 +274,7 @@ function App() {
         audit: audit.events,
         memory,
         queries: queries.queries,
+        runs: runs.runs,
         metrics
       });
       setError("");
@@ -286,9 +332,11 @@ function App() {
       "parameters_bound",
       "activity_started",
       "activity_completed",
+      "activity_heartbeat",
       "answer_quality_validated",
       "memory_written",
       "response_cached",
+      "run_blocked",
       "completed",
       "final",
       "error"
@@ -314,8 +362,10 @@ function App() {
           setBusy(false);
           await refresh();
           if (response.request_id) {
-            const detail = await request<{ query: QueryArtifact }>(`/queries/${response.request_id}`);
-            setSelectedQuery(detail.query);
+            const detail = await request<{ query: QueryArtifact; run: RunRecord; events: RunEvent[] }>(`/queries/${response.request_id}`);
+            setSelectedQuery(detail.query || { request_id: response.request_id, query: nextQuery });
+            setSelectedRun(detail.run);
+            setSelectedRunEvents(detail.events || []);
           }
         }
         if (eventType === "error") {
@@ -345,8 +395,30 @@ function App() {
   }
 
   async function openQuery(requestId: string) {
-    const detail = await request<{ query: QueryArtifact }>(`/queries/${requestId}`);
-    setSelectedQuery(detail.query);
+    const detail = await request<{ query: QueryArtifact; run: RunRecord; events: RunEvent[] }>(`/queries/${requestId}`);
+    setSelectedQuery(detail.query || { request_id: requestId, query: detail.run?.query });
+    setSelectedRun(detail.run);
+    setSelectedRunEvents(detail.events || []);
+  }
+
+  async function approveWorkflow(workflowId: string) {
+    const response = await request<{ workflow: WorkflowTemplate }>(`/workflows/${workflowId}/approve`, {
+      method: "POST",
+      headers: { "x-user-role": "approver", "x-user-id": userId },
+      body: JSON.stringify({ review_notes: "Approved from operations console." })
+    });
+    setSelectedWorkflow(response.workflow);
+    await refresh();
+  }
+
+  async function deprecateWorkflow(workflowId: string) {
+    const response = await request<{ workflow: WorkflowTemplate }>(`/workflows/${workflowId}/deprecate`, {
+      method: "POST",
+      headers: { "x-user-role": "approver", "x-user-id": userId },
+      body: JSON.stringify({ review_notes: "Deprecated from operations console." })
+    });
+    setSelectedWorkflow(response.workflow);
+    await refresh();
   }
 
   async function createSchedule() {
@@ -428,6 +500,8 @@ function App() {
           <StatusCard icon={<Server />} label="API" value={snapshot.ready?.status || "checking"} />
           <StatusCard icon={<Database />} label="Postgres" value={snapshot.ready?.postgres ? "connected" : "fallback"} />
           <StatusCard icon={<Database />} label="Redis" value={snapshot.ready?.redis ? "connected" : "fallback"} />
+          <StatusCard icon={<ShieldCheck />} label="Runtime Mode" value={snapshot.runtime?.production_mode ? "production" : "local"} />
+          <StatusCard icon={<ShieldCheck />} label="Strict Gates" value={snapshot.runtime?.strict_runtime ? "enabled" : "dev"} />
           <StatusCard icon={<BrainCircuit />} label="LLM" value={`${snapshot.runtime?.llm_provider || "?"} / ${snapshot.runtime?.llm_model || "?"}`} />
           <StatusCard icon={<Layers3 />} label="Templates" value={String(snapshot.workflows.length)} />
           <StatusCard icon={<Play />} label="Planned" value={String(plannedCount)} />
@@ -528,6 +602,20 @@ function App() {
             </div>
           </Panel>
 
+          <Panel title="Durable Runs" icon={<History />}>
+            <div className="list">
+              {snapshot.runs.map((run) => (
+                <button className="ledger-item" key={run.request_id} onClick={() => openQuery(run.request_id)}>
+                  <span className={`pill ${run.status}`}>{run.status}</span>
+                  <strong>{run.query}</strong>
+                  <span>{run.request_id} | {run.workflow_id || "no workflow yet"}</span>
+                  <span>{run.blocked_reason || run.recovery_guidance || run.updated_at}</span>
+                </button>
+              ))}
+              {snapshot.runs.length === 0 && <Empty text="No durable runs recorded yet." />}
+            </div>
+          </Panel>
+
           <Panel title="Schedules" icon={<Clock3 />}>
             <label>Schedule Query</label>
             <textarea value={scheduleQuery} onChange={(event) => setScheduleQuery(event.target.value)} />
@@ -574,6 +662,7 @@ function App() {
                   onClick={() => setSelectedWorkflow(template)}
                 >
                   <strong>{template.workflow_type}</strong>
+                  <span className={`pill ${template.approval_state}`}>{template.approval_state}</span>
                   <span>{template.workflow_id}</span>
                   <span>{template.steps.length} steps | success {template.success_count} | failure {template.failure_count}</span>
                 </button>
@@ -582,7 +671,21 @@ function App() {
             </div>
           </Panel>
           <Panel title="Template Detail" icon={<Workflow />}>
-            {selectedWorkflow ? <JsonBlock value={selectedWorkflow} /> : <Empty text="Select a workflow template." />}
+            {selectedWorkflow ? (
+              <>
+                <div className="button-row left">
+                  <button onClick={() => approveWorkflow(selectedWorkflow.workflow_id)}>
+                    <CheckCircle2 size={16} /> Approve
+                  </button>
+                  <button className="secondary" onClick={() => deprecateWorkflow(selectedWorkflow.workflow_id)}>
+                    <ShieldCheck size={16} /> Deprecate
+                  </button>
+                </div>
+                <JsonBlock value={selectedWorkflow} />
+              </>
+            ) : (
+              <Empty text="Select a workflow template." />
+            )}
           </Panel>
         </section>
 
@@ -592,6 +695,7 @@ function App() {
               <div className="quality-grid">
                 <Dependency title="Understood As" value={selectedQuery.prompt_understanding} />
                 <Dependency title="Answer Quality" value={selectedQuery.answer_quality} />
+                <Dependency title="Evidence Citations" value={(selectedQuery.answer_quality as Record<string, unknown> | undefined)?.evidence_citations || selectedRun?.quality_report?.evidence_citations || []} />
               </div>
             ) : (
               <Empty text="Select a query to inspect prompt understanding confidence and answer grounding." />
@@ -608,6 +712,8 @@ function App() {
             {selectedQuery ? (
               <div className="dependency-grid">
                 <Dependency title="Intent" value={selectedQuery.canonical_intent} />
+                <Dependency title="Durable Run Record" value={selectedRun || {}} />
+                <Dependency title="Durable Run Events" value={selectedRunEvents} />
                 <Dependency title="Prompt Understanding" value={selectedQuery.prompt_understanding} />
                 <Dependency title="Replay Decision" value={selectedQuery.replay_decision} />
                 <Dependency title="Generated/Reused Workflow" value={selectedQuery.workflow} />

@@ -29,6 +29,8 @@ class WorkflowExecutor:
             try:
                 result = await self._execute_temporal(execution)
             except Exception:
+                if self.settings.production_mode or not self.settings.allow_direct_executor_fallback:
+                    raise
                 result = await self._execute_direct(execution, emit)
             return result
         finally:
@@ -42,6 +44,13 @@ class WorkflowExecutor:
             id=f"{execution.request_id}-{execution.workflow.workflow_id}",
             task_queue=self.settings.temporal_task_queue,
         )
+
+    async def temporal_available(self) -> bool:
+        try:
+            await Client.connect(self.settings.temporal_address, namespace=self.settings.temporal_namespace)
+            return True
+        except Exception:
+            return False
 
     async def _execute_direct(
         self,
@@ -71,6 +80,14 @@ class WorkflowExecutor:
                 }
             )
             if emit:
+                await emit(
+                    "activity_heartbeat",
+                    {
+                        "step": step.name,
+                        "tool": step.tool,
+                        "partial_outputs": {step.name: output},
+                    },
+                )
                 await emit(
                     "activity_completed",
                     {

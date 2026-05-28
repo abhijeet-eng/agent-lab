@@ -5,6 +5,8 @@ import statistics
 from datetime import datetime, timezone
 from typing import Any
 
+from app.agents.schemas import ToolContract
+
 
 TOOL_VERSION = "mock-fab-tools-v1"
 
@@ -218,3 +220,76 @@ TOOL_REGISTRY = {
     "recommend_actions": recommend_actions,
     "summarize_findings": summarize_findings,
 }
+
+
+TOOL_CONTRACTS = {
+    "get_lot_data": ToolContract(
+        tool_name="get_lot_data",
+        version=TOOL_VERSION,
+        evidence_type="lot_history",
+        input_schema={"required": ["tool_id", "time_range"]},
+        output_schema={"required": ["tool_id", "time_range", "lots"]},
+        idempotency_key_fields=["tool_id", "time_range"],
+    ),
+    "get_yield_data": ToolContract(
+        tool_name="get_yield_data",
+        version=TOOL_VERSION,
+        evidence_type="yield_timeseries",
+        input_schema={"required": ["tool_id", "time_range"]},
+        output_schema={"required": ["tool_id", "time_range", "points"]},
+        idempotency_key_fields=["tool_id", "time_range"],
+    ),
+    "get_tool_telemetry": ToolContract(
+        tool_name="get_tool_telemetry",
+        version=TOOL_VERSION,
+        evidence_type="tool_telemetry",
+        input_schema={"required": ["tool_id", "time_range"]},
+        output_schema={"required": ["tool_id", "time_range", "sensors"]},
+        idempotency_key_fields=["tool_id", "time_range"],
+    ),
+    "get_maintenance_events": ToolContract(
+        tool_name="get_maintenance_events",
+        version=TOOL_VERSION,
+        evidence_type="maintenance_events",
+        input_schema={"required": ["tool_id", "time_range"]},
+        output_schema={"required": ["tool_id", "time_range", "events"]},
+        idempotency_key_fields=["tool_id", "time_range"],
+    ),
+    "detect_excursion": ToolContract(
+        tool_name="detect_excursion",
+        version=TOOL_VERSION,
+        evidence_type="excursion_detection",
+        input_schema={"required": ["yield_data"]},
+        output_schema={"required": ["tool_id", "time_range", "severity", "excursions"]},
+    ),
+    "correlate_signals": ToolContract(
+        tool_name="correlate_signals",
+        version=TOOL_VERSION,
+        evidence_type="signal_correlation",
+        input_schema={"required": ["excursion", "telemetry", "lots", "maintenance"]},
+        output_schema={"required": ["tool_id", "time_range", "severity", "likely_driver", "confidence"]},
+    ),
+    "recommend_actions": ToolContract(
+        tool_name="recommend_actions",
+        version=TOOL_VERSION,
+        evidence_type="recommended_actions",
+        input_schema={"required": ["correlation"]},
+        output_schema={"required": ["tool_id", "time_range", "actions"]},
+    ),
+    "summarize_findings": ToolContract(
+        tool_name="summarize_findings",
+        version=TOOL_VERSION,
+        evidence_type="summary",
+        input_schema={"required": ["data"]},
+        output_schema={"required": ["summary", "recommendation", "evidence"]},
+    ),
+}
+
+
+def validate_contract_payload(tool_name: str, payload: dict[str, Any], direction: str) -> None:
+    contract = TOOL_CONTRACTS[tool_name]
+    schema = contract.input_schema if direction == "input" else contract.output_schema
+    required = schema.get("required", [])
+    missing = [field for field in required if field not in payload or payload.get(field) is None]
+    if missing:
+        raise ValueError(f"{tool_name} {direction} contract violation: missing {', '.join(missing)}")

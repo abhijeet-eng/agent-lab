@@ -26,10 +26,23 @@ The demo workflow analyzes yield excursions for a tool over a time range using d
 
 - `get_lot_data`
 - `get_yield_data`
+- `get_tool_telemetry`
+- `get_maintenance_events`
 - `detect_excursion`
+- `correlate_signals`
+- `recommend_actions`
 - `summarize_findings`
 
 LLM calls are kept outside deterministic Temporal workflow code. The workflow code only executes activities.
+
+Reliability posture:
+
+- `/ask` is async by default and creates a durable run.
+- `/ask?wait=true` keeps the old sync demo behavior.
+- Production mode fails closed when required dependencies are unavailable.
+- Replay requires an active approved workflow template plus a replay contract match.
+- Tool calls validate versioned input/output contracts.
+- Final results include quality reports and evidence citations.
 
 ## Local Setup
 
@@ -55,6 +68,10 @@ Important settings in `.env`:
 
 ```bash
 API_KEY=dev-api-key
+APP_ENV=local
+STRICT_RUNTIME=false
+ALLOW_DIRECT_EXECUTOR_FALLBACK=true
+AUTO_APPROVE_LOCAL_WORKFLOWS=true
 LLM_PROVIDER=openai
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4.1-mini
@@ -98,10 +115,33 @@ If Ollama is unavailable, the API returns a meaningful provider error instead of
 
 You can run this from the React operations console at `http://localhost:8000/react`, or use curl.
 
-First request plans and stores a workflow:
+Async request creates a durable run and returns immediately:
 
 ```bash
 curl -s http://localhost:8000/ask \
+  -H "content-type: application/json" \
+  -H "x-api-key: dev-api-key" \
+  -d '{"query":"Analyze yield excursion for tool T123 for last 24 hours","user_id":"demo-user"}'
+```
+
+Expected: `202 Accepted` with `request_id`, `status_url`, and `stream_url`.
+
+Poll the durable run:
+
+```bash
+curl -s http://localhost:8000/runs/<request_id> -H "x-api-key: dev-api-key"
+```
+
+Stream persisted run events:
+
+```bash
+curl -N http://localhost:8000/runs/<request_id>/events -H "x-api-key: dev-api-key"
+```
+
+Use sync demo mode when you want the full response inline. First request plans and stores a workflow:
+
+```bash
+curl -s "http://localhost:8000/ask?wait=true" \
   -H "content-type: application/json" \
   -H "x-api-key: dev-api-key" \
   -d '{"query":"Analyze yield excursion for tool T123 for last 24 hours","user_id":"demo-user"}'
@@ -112,7 +152,7 @@ Expected: `"mode":"planned"`.
 Second request reuses the stored template and skips planning:
 
 ```bash
-curl -s http://localhost:8000/ask \
+curl -s "http://localhost:8000/ask?wait=true" \
   -H "content-type: application/json" \
   -H "x-api-key: dev-api-key" \
   -d '{"query":"Analyze yield excursion for tool T456 for last 7 days","user_id":"demo-user"}'
@@ -124,6 +164,17 @@ List templates:
 
 ```bash
 curl -s http://localhost:8000/workflows -H "x-api-key: dev-api-key"
+```
+
+Approve a workflow for replay:
+
+```bash
+curl -s http://localhost:8000/workflows/<workflow_id>/approve \
+  -H "content-type: application/json" \
+  -H "x-api-key: dev-api-key" \
+  -H "x-user-role: approver" \
+  -H "x-user-id: yield-lead" \
+  -d '{"review_notes":"Reviewed contract, tools, and evidence policy."}'
 ```
 
 ## Schedules
@@ -155,6 +206,9 @@ The console lets you:
 - View recent executions, mode, workflow ID, bound parameters, similarity score, and summaries.
 - Inspect per-query artifacts: canonical intent, replay decision, generated/reused workflow, activity inputs/outputs, memory writes, audit events, and cache state.
 - Inspect reusable workflow templates.
+- Approve or deprecate workflow templates.
+- Inspect durable run records and replayable run events.
+- Inspect answer quality reports and evidence citations.
 - Create recurring schedules.
 - Monitor runtime config, LLM provider, readiness, cache/planner/replay metrics.
 - Inspect operational memory entities and relationships.
@@ -179,7 +233,11 @@ The repo includes a minimal stdio MCP server with deterministic fab tools:
 
 - `get_lot_data`
 - `get_yield_data`
+- `get_tool_telemetry`
+- `get_maintenance_events`
 - `detect_excursion`
+- `correlate_signals`
+- `recommend_actions`
 - `summarize_findings`
 - `run_yield_excursion_workflow`
 
@@ -210,11 +268,28 @@ Example MCP client config:
 - `/ready` reports Postgres and Redis readiness.
 - Logs are structured JSON and include request/workflow IDs where relevant.
 - Tool calls log tool name, input hash, duration, status, and errors.
+- Run events are persisted and replayable.
+- Metrics include run events, replay blocks, quality gate outcomes, queue depth, and dependency degradation.
 - Langfuse is a no-op fallback unless credentials are present.
 
 ## Governance And Auditability
 
-The runtime stores workflow templates, execution audit events, success/failure counts, tool versions, validation rules, and replay decisions. It does not store hidden reasoning or chain-of-thought.
+The runtime stores workflow templates, execution audit events, success/failure counts, tool versions, validation rules, replay decisions, run records, run events, quality reports, and evidence citations. It does not store hidden reasoning or chain-of-thought.
+
+Workflow templates have approval states: `draft`, `approved`, `active`, `deprecated`, and `blocked`. Replay only uses `active` templates. Local mode can auto-approve new templates for demos; production mode creates draft templates and requires approval.
+
+## Production Mode
+
+Set:
+
+```bash
+APP_ENV=production
+STRICT_RUNTIME=true
+ALLOW_DIRECT_EXECUTOR_FALLBACK=false
+AUTO_APPROVE_LOCAL_WORKFLOWS=false
+```
+
+In production mode, the runtime blocks investigations when required dependencies are unavailable. Postgres is the durable source of truth for run artifacts and audit records; Redis is short-term cache/idempotency state; Temporal is mandatory for workflow execution.
 
 ## Tests
 
@@ -223,4 +298,4 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The tests exercise canonicalization, parameter binding, similarity, replay decisions, workflow registry storage, cache behavior, direct replay execution, and Temporal workflow shape.
+The tests exercise canonicalization, parameter binding, similarity, replay decisions, workflow registry storage, cache behavior, async run creation, production fail-closed behavior, approval-gated replay, answer quality, direct replay execution, and Temporal workflow shape.

@@ -13,7 +13,7 @@ def test_answer_quality_passes_when_required_evidence_is_present():
             {"tool": "get_maintenance_events"},
             {"tool": "detect_excursion"},
             {"tool": "correlate_signals"},
-            {"tool": "recommend_actions"},
+            {"tool": "recommend_actions", "output": {"actions": [{"action": "Hold affected lots."}]}},
         ],
     }
     understanding = PromptUnderstanding(
@@ -38,6 +38,8 @@ def test_answer_quality_passes_when_required_evidence_is_present():
     assert report.grounded is True
     assert report.evidence_sufficient is True
     assert report.unsupported_claims == []
+    assert report.quality_gate_status == "passed"
+    assert report.evidence_citations
 
 
 def test_answer_quality_flags_unsupported_recommendation():
@@ -60,3 +62,4 @@ def test_answer_quality_flags_unsupported_recommendation():
     assert report.grounded is False
     assert "signal_correlation" in report.missing_evidence
     assert "recommendation_without_recommend_actions" in report.unsupported_claims
+    assert report.quality_gate_status == "warning"

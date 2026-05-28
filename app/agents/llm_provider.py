@@ -9,7 +9,7 @@ from openai import AsyncOpenAI
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 from app.agents.planner import deterministic_yield_plan
-from app.agents.schemas import CanonicalIntent, PlanOutput, ReplayContract, ReplayVerifierResult
+from app.agents.schemas import CanonicalIntent, PlanOutput, PromptUnderstanding, ReplayContract, ReplayVerifierResult
 from app.config import Settings
 from app.replay.canonicalizer import IntentCanonicalizer
 
@@ -51,6 +51,25 @@ class LLMProvider:
         if intent.workflow_type == "yield_excursion_analysis":
             return deterministic_yield_plan(intent)
         return deterministic_yield_plan(intent)
+
+    async def classify_prompt_understanding(
+        self, query: str, intent: CanonicalIntent, baseline: PromptUnderstanding
+    ) -> PromptUnderstanding:
+        if not self.settings.enable_prompt_classifier:
+            return baseline
+        try:
+            if self.settings.llm_provider == "ollama":
+                return await self._ollama_prompt_understanding(query, intent, baseline)
+            if self.settings.openai_api_key:
+                return await self._openai_prompt_understanding(query, intent, baseline)
+        except Exception:
+            blocked = baseline.model_copy(deep=True)
+            blocked.confidence = min(blocked.confidence, 0.5)
+            blocked.ambiguities = [*blocked.ambiguities, "prompt_classifier_unavailable_or_malformed"]
+            blocked.should_clarify = True
+            blocked.risk_level = "medium" if blocked.risk_level == "low" else blocked.risk_level
+            return blocked
+        return baseline
 
     async def summarize_result(self, result: dict[str, Any]) -> dict[str, Any]:
         return {"summary": result.get("summary", "Workflow completed."), "result": result}
@@ -173,6 +192,37 @@ class LLMProvider:
         )
         return ReplayVerifierResult(**parse_json_object(response.choices[0].message.content or "{}"))
 
+    async def _openai_prompt_understanding(
+        self, query: str, intent: CanonicalIntent, baseline: PromptUnderstanding
+    ) -> PromptUnderstanding:
+        client = AsyncOpenAI(api_key=self.settings.openai_api_key)
+        response = await client.chat.completions.create(
+            model=self.settings.openai_model,
+            temperature=0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Return only JSON matching PromptUnderstanding fields: intent_class, objective, "
+                        "requested_operation, evidence_scope, output_type, actionability, risk_level, "
+                        "confidence, ambiguities, should_clarify. Be conservative for factory operations."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "query": query,
+                            "canonical_intent": intent.model_dump(mode="json"),
+                            "baseline": baseline.model_dump(mode="json"),
+                        }
+                    ),
+                },
+            ],
+            response_format={"type": "json_object"},
+        )
+        return PromptUnderstanding(**parse_json_object(response.choices[0].message.content or "{}"))
+
     async def _ollama_verify_replay(
         self, request_contract: ReplayContract, workflow_contract: ReplayContract
     ) -> ReplayVerifierResult:
@@ -197,3 +247,30 @@ class LLMProvider:
             response.raise_for_status()
         data = response.json()
         return ReplayVerifierResult(**parse_json_object(data.get("response") or data.get("thinking") or "{}"))
+
+    async def _ollama_prompt_understanding(
+        self, query: str, intent: CanonicalIntent, baseline: PromptUnderstanding
+    ) -> PromptUnderstanding:
+        payload = {
+            "model": self.settings.ollama_model,
+            "stream": False,
+            "format": "json",
+            "prompt": (
+                "Return only JSON matching PromptUnderstanding fields: intent_class, objective, "
+                "requested_operation, evidence_scope, output_type, actionability, risk_level, "
+                "confidence, ambiguities, should_clarify. Be conservative for factory operations.\n"
+                + json.dumps(
+                    {
+                        "query": query,
+                        "canonical_intent": intent.model_dump(mode="json"),
+                        "baseline": baseline.model_dump(mode="json"),
+                    }
+                )
+            ),
+            "options": {"temperature": 0},
+        }
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(f"{self.settings.ollama_base_url}/api/generate", json=payload)
+            response.raise_for_status()
+        data = response.json()
+        return PromptUnderstanding(**parse_json_object(data.get("response") or data.get("thinking") or "{}"))

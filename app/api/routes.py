@@ -5,10 +5,11 @@ import json
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
-from app.agents.schemas import AskRequest, AskResponse, ExecutionRequest, WorkflowTemplate
+from app.agents.schemas import AskRequest, ExecutionRequest, WorkflowTemplate
+from app.agents.tools import TOOL_CONTRACTS
 from app.observability.metrics import metrics_response
 from app.workflows.schedules import create_interval_schedule
 
@@ -23,7 +24,7 @@ async def health() -> dict[str, str]:
 @router.get("/ready")
 async def ready(request: Request) -> dict[str, Any]:
     return {
-        "status": "ready",
+        "status": "ready" if bool(request.app.state.db.pool) or not request.app.state.settings.production_mode else "degraded",
         "postgres": bool(request.app.state.db.pool),
         "redis": bool(request.app.state.cache.client),
         "temporal_mode": "temporal_with_direct_fallback",
@@ -33,6 +34,9 @@ async def ready(request: Request) -> dict[str, Any]:
             if request.app.state.settings.llm_provider == "ollama"
             else request.app.state.settings.openai_model
         ),
+        "production_mode": request.app.state.settings.production_mode,
+        "allow_direct_executor_fallback": request.app.state.settings.allow_direct_executor_fallback,
+        "strict_runtime": request.app.state.settings.strict_runtime,
     }
 
 
@@ -56,9 +60,34 @@ async def react_ui() -> FileResponse:
     return FileResponse("ui-react/dist/index.html")
 
 
-@router.post("/ask", response_model=AskResponse)
-async def ask(payload: AskRequest, request: Request) -> AskResponse:
-    return await request.app.state.runtime.handle_ask(payload)
+@router.post("/ask", response_model=None)
+async def ask(
+    payload: AskRequest,
+    request: Request,
+    wait: bool = Query(False),
+) -> Any:
+    try:
+        if wait:
+            return await request.app.state.runtime.handle_ask(payload)
+        submitted = await request.app.state.runtime.submit_ask(payload)
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=submitted.model_dump(mode="json"))
+    except Exception as exc:
+        if exc.__class__.__name__ == "DependencyUnavailableError":
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "status": "blocked",
+                    "blocked_reason": str(exc),
+                    "failed_gates": getattr(exc, "failed_gates", []),
+                    "recovery_guidance": "Restore required dependencies or switch to explicit local mode.",
+                },
+            )
+        if exc.__class__.__name__ == "BackpressureError":
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"status": "blocked", "blocked_reason": str(exc), "recovery_guidance": "Retry later."},
+            )
+        raise
 
 
 @router.get("/ask/stream")
@@ -127,7 +156,69 @@ async def queries(request: Request) -> dict[str, Any]:
 
 @router.get("/queries/{request_id}")
 async def query_detail(request_id: str, request: Request) -> dict[str, Any]:
-    return {"query": request.app.state.query_artifacts.get(request_id)}
+    artifact = request.app.state.query_artifacts.get(request_id)
+    run = await request.app.state.runs.get(request_id)
+    events = await request.app.state.runs.events(request_id)
+    return {
+        "query": artifact,
+        "run": run.model_dump(mode="json") if run else None,
+        "events": [event.model_dump(mode="json") for event in events],
+    }
+
+
+@router.get("/runs")
+async def runs(request: Request, tenant_id: str | None = Query(None)) -> dict[str, Any]:
+    records = await request.app.state.runs.list(tenant_id=tenant_id)
+    return {"runs": [record.model_dump(mode="json") for record in records]}
+
+
+@router.get("/runs/{request_id}")
+async def run_detail(request_id: str, request: Request) -> dict[str, Any]:
+    run = await request.app.state.runs.get(request_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    events = await request.app.state.runs.events(request_id)
+    return {
+        "run": run.model_dump(mode="json"),
+        "events": [event.model_dump(mode="json") for event in events],
+    }
+
+
+@router.get("/runs/{request_id}/events")
+async def run_events(
+    request_id: str,
+    request: Request,
+    after_sequence: int = Query(0),
+) -> StreamingResponse:
+    async def event_stream():
+        sequence = after_sequence
+        while True:
+            events = await request.app.state.runs.events(request_id, sequence)
+            for event in events:
+                sequence = max(sequence, event.sequence)
+                yield f"event: {event.event_type}\ndata: {event.model_dump_json()}\n\n"
+            run = await request.app.state.runs.get(request_id)
+            if run and run.status in {"completed", "failed", "cancelled", "blocked"}:
+                yield f"event: run_status\ndata: {run.model_dump_json()}\n\n"
+                break
+            await asyncio.sleep(0.5)
+            yield "event: heartbeat\ndata: {}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@router.post("/runs/{request_id}/cancel")
+async def cancel_run(request_id: str, request: Request) -> dict[str, Any]:
+    run = await request.app.state.runs.cancel(request_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"run": run.model_dump(mode="json")}
+
+
+@router.post("/runs/{request_id}/retry")
+async def retry_run(request_id: str, request: Request) -> dict[str, Any]:
+    submitted = await request.app.state.runtime.retry_run(request_id)
+    return submitted.model_dump(mode="json")
 
 
 @router.get("/runtime")
@@ -144,6 +235,14 @@ async def runtime(request: Request) -> dict[str, Any]:
         "temporal_task_queue": settings.temporal_task_queue,
         "langfuse_enabled": request.app.state.langfuse.enabled,
         "otel_enabled": bool(settings.otel_exporter_otlp_endpoint),
+        "production_mode": settings.production_mode,
+        "strict_runtime": settings.strict_runtime,
+        "allow_direct_executor_fallback": settings.allow_direct_executor_fallback,
+        "auto_approve_local_workflows": settings.auto_approve_local_workflows,
+        "max_concurrent_runs_per_tenant": settings.max_concurrent_runs_per_tenant,
+        "tool_contracts": {
+            name: contract.model_dump(mode="json") for name, contract in TOOL_CONTRACTS.items()
+        },
     }
 
 
@@ -207,3 +306,53 @@ async def schedule(payload: dict[str, Any], request: Request) -> dict[str, Any]:
 @router.get("/schedules")
 async def schedules(request: Request) -> dict[str, Any]:
     return {"schedules": request.app.state.schedules}
+
+
+def _require_approver(request: Request) -> str:
+    role = request.headers.get("x-user-role", "operator")
+    actor = request.headers.get("x-user-id", "api-user")
+    if role not in {"approver", "admin"}:
+        raise HTTPException(status_code=403, detail="Workflow approval requires approver or admin role")
+    return actor
+
+
+@router.post("/workflows/{workflow_id}/approve")
+async def approve_workflow(workflow_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    actor = _require_approver(request)
+    template = await request.app.state.registry.update_approval_state(
+        workflow_id,
+        "active",
+        actor=actor,
+        notes=payload.get("review_notes"),
+        policy_version=payload.get("policy_version", "replay-policy-v1"),
+    )
+    if not template:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    await request.app.state.db.audit(
+        payload.get("request_id", f"approval_{workflow_id}"),
+        workflow_id,
+        "workflow_approved",
+        {"actor": actor, "review_notes": payload.get("review_notes")},
+    )
+    return {"workflow": template.model_dump(mode="json")}
+
+
+@router.post("/workflows/{workflow_id}/deprecate")
+async def deprecate_workflow(workflow_id: str, payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    actor = _require_approver(request)
+    template = await request.app.state.registry.update_approval_state(
+        workflow_id,
+        "deprecated",
+        actor=actor,
+        notes=payload.get("review_notes"),
+        policy_version=payload.get("policy_version", "replay-policy-v1"),
+    )
+    if not template:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    await request.app.state.db.audit(
+        payload.get("request_id", f"deprecate_{workflow_id}"),
+        workflow_id,
+        "workflow_deprecated",
+        {"actor": actor, "review_notes": payload.get("review_notes")},
+    )
+    return {"workflow": template.model_dump(mode="json")}

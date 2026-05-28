@@ -92,3 +92,23 @@ def test_prompt_understanding_clarification_blocks_replay():
 
     assert blocked.should_replay is False
     assert blocked.reason == "prompt_understanding_requires_clarification"
+
+
+def test_draft_template_does_not_replay_even_with_contract_match():
+    template, contract = _template_and_contract()
+    template.approval_state = "draft"
+
+    decision = ReplayDecider(0.82).decide(SimilarWorkflow(template, 0.99), contract)
+
+    assert decision.should_replay is False
+    assert "workflow_approval_state" in decision.failed_gates
+
+
+def test_missing_tool_version_blocks_replay():
+    template, contract = _template_and_contract()
+    template.tool_versions = {}
+
+    decision = ReplayDecider(0.82).decide(SimilarWorkflow(template, 0.99), contract)
+
+    assert decision.should_replay is False
+    assert "tool_version_policy" in decision.failed_gates

@@ -846,6 +846,22 @@ Animated walkthrough:
 
 ![agent-replay-lab UI walkthrough](assets/ui-walkthrough.gif)
 
+Production hardening walkthrough:
+
+![Production hardening UI walkthrough](assets/ui-production-hardening-walkthrough.gif)
+
+Runtime status, strict/degraded dependency cards, chat entry, and replay metrics:
+
+![Production hardening dashboard](assets/ui-production-hardening.png)
+
+Durable runs, per-query storage ledger, and execution history:
+
+![Quality and durable run view](assets/ui-quality-audit.png)
+
+Governance/template area and operational drill-down view:
+
+![Governance template view](assets/ui-governance-templates.png)
+
 Chat and realtime execution view:
 
 ![Realtime operations dashboard](assets/ui-realtime-dashboard.png)
@@ -1210,35 +1226,265 @@ flowchart TD
   Browser["Browser"] --> App
 ```
 
+## Production Reliability Posture
+
+The hardening pass changes the platform posture from "demo fallback first" to "production fail closed." Local mode still supports direct execution and in-memory fallbacks for demos, but production mode treats missing dependencies as blocking reliability failures.
+
+```mermaid
+flowchart TD
+  Ask["POST /ask"] --> Mode{"Production Mode?"}
+  Mode -- "No" --> Local["Local/dev: allow explicit fallbacks"]
+  Mode -- "Yes" --> Gates["Dependency Gates"]
+  Gates --> PG{"Postgres ready?"}
+  PG -- "No" --> Block["Block Run"]
+  PG -- "Yes" --> Redis{"Redis ready?"}
+  Redis -- "No" --> Block
+  Redis -- "Yes" --> Temporal{"Temporal ready?"}
+  Temporal -- "No" --> Block
+  Temporal -- "Yes" --> LLM{"Required LLM ready?"}
+  LLM -- "No" --> Block
+  LLM -- "Yes" --> Run["Create Durable Run"]
+  Local --> Run
+```
+
+Production defaults:
+
+- Postgres is the durable source of truth for runs, events, templates, and audit artifacts.
+- Redis is short-term cache/idempotency state only.
+- Temporal is mandatory for production workflow execution.
+- Direct execution fallback is local/dev only.
+- Newly planned templates are draft in production and cannot replay until approved.
+- Replay requires an active template, exact replay contract compatibility, and tool-version compatibility.
+- Ambiguous or high-risk prompt understanding blocks execution before tools run.
+
+## Fail-Closed Dependency Matrix
+
+| Dependency | Local/dev behavior | Production behavior | Reason |
+| --- | --- | --- | --- |
+| Postgres | Use in-memory run/template/audit fallback | Block run | Run history and audit must be durable |
+| Redis | Use in-memory cache fallback | Block run | Idempotency and locks must be reliable |
+| Temporal | Use direct executor if enabled | Block run | Workflow durability must not be optional |
+| LLM provider | Use deterministic fallback when possible | Block if required provider is unavailable | Prompt understanding/planning policy must be explicit |
+| Graphiti | Use compatible fallback graph | Allow degraded memory with visible status | Graph memory is important but not required to execute a run |
+| Langfuse/OTel | No-op fallback | No-op unless configured | Observability export should not stop local execution |
+
+## Durable Run Lifecycle
+
+`POST /ask` now defaults to async submission. The synchronous path remains available as `POST /ask?wait=true` for demos and tests.
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued
+  queued --> running
+  running --> canonicalized
+  canonicalized --> replay_decided
+  replay_decided --> replayed
+  replay_decided --> planned
+  planned --> completed
+  replayed --> completed
+  running --> blocked
+  running --> failed
+  queued --> cancelled
+  running --> cancelled
+  failed --> queued: retry
+  blocked --> queued: retry after clarification
+```
+
+Durable APIs:
+
+- `POST /ask?wait=false`: create run and return `202 Accepted`.
+- `POST /ask?wait=true`: demo-compatible sync response.
+- `GET /runs/{request_id}`: current state, partial outputs, replay decision, quality report, final result.
+- `GET /runs/{request_id}/events`: replay persisted progress events over SSE.
+- `POST /runs/{request_id}/cancel`: mark run cancelled.
+- `POST /runs/{request_id}/retry`: create a new run from the previous request.
+
+```mermaid
+sequenceDiagram
+  participant UI
+  participant API
+  participant DB as Postgres Run Store
+  participant T as Temporal
+  participant W as Worker
+
+  UI->>API: POST /ask
+  API->>DB: create run(status=queued)
+  API-->>UI: 202 request_id + status_url + stream_url
+  API->>T: start workflow execution
+  UI->>API: GET /runs/{id}/events
+  W->>DB: append activity/event/partial output
+  API-->>UI: persisted SSE event
+  W->>DB: store final result + quality report
+  API-->>UI: completed status
+```
+
+## Workflow Approval Lifecycle
+
+Workflow memory is governed. A planned workflow is not automatically replay-safe in production just because it executed once.
+
+```mermaid
+stateDiagram-v2
+  [*] --> draft
+  draft --> active: approver review
+  active --> deprecated: replacement or policy change
+  active --> blocked: quality/security issue
+  deprecated --> active: explicit reapproval
+  blocked --> draft: remediation
+```
+
+Replay only uses `active` templates. Local mode can auto-approve newly planned templates for the demo flow; production mode stores new templates as `draft`.
+
+Approval APIs:
+
+- `POST /workflows/{workflow_id}/approve`
+- `POST /workflows/{workflow_id}/deprecate`
+
+Approval requires `x-user-role: approver` or `x-user-role: admin` and persists actor, notes, approval timestamp, and policy version.
+
+## Tool Contract Model
+
+Each tool has an explicit versioned contract.
+
+```mermaid
+classDiagram
+  class ToolContract {
+    tool_name
+    version
+    evidence_type
+    side_effect_level
+    input_schema
+    output_schema
+    timeout_seconds
+    retry_attempts
+    idempotency_key_fields
+  }
+
+  class ToolCall {
+    request_id
+    workflow_id
+    tool_name
+    input_hash
+    output_hash
+    duration
+    status
+  }
+
+  ToolCall --> ToolContract
+```
+
+Tool execution now validates required input fields before calling the tool and required output fields after execution. If a tool violates its contract, execution fails and the run records the error. This prevents downstream summaries from relying on malformed or incomplete evidence.
+
+## Evidence Citation and Quality Gate Model
+
+The quality gate ties final answers to executed evidence.
+
+```mermaid
+flowchart TD
+  Steps["Executed Tool Steps"] --> Citations["Evidence Citations"]
+  Citations --> Summary["Final Summary"]
+  Citations --> Recommendations["Recommendations"]
+  Summary --> Gate{"Quality Gate"}
+  Recommendations --> Gate
+  Gate -- "passed" --> Return["Return Result"]
+  Gate -- "warning" --> Cautious["Return Provisional Result"]
+  Gate -- "blocked" --> Blocked["Block Confident Answer"]
+```
+
+Quality reports include:
+
+- `grounded`
+- `evidence_sufficient`
+- `confidence`
+- `missing_evidence`
+- `unsupported_claims`
+- `evidence_citations`
+- `quality_gate_status`
+
+Recommendations require matching evidence, and unsupported claims are surfaced in the UI and audit artifacts.
+
+## Replay Safety Matrix
+
+| Gate | Replay requirement | Failure behavior |
+| --- | --- | --- |
+| Candidate retrieval | similarity above threshold | plan or block, never replay |
+| Approval state | template must be `active` | block replay |
+| Workflow type | exact match | block replay |
+| Intent class | exact match | block replay |
+| Objective | exact match | block replay |
+| Evidence | request evidence subset of template evidence | block replay |
+| Required tools | approved tool chain match | block replay |
+| Output contract | exact match | block replay |
+| Bindable params | only declared params differ | block replay |
+| Risk tier | low risk only | block replay |
+| Tool versions | all versions satisfy policy | block replay |
+| Optional verifier | compatible and low risk | verifier can block, never override |
+
+## Observability and Audit Trace
+
+```mermaid
+flowchart TD
+  Request["API Request"] --> Trace["trace_id"]
+  Trace --> Run["Run Record"]
+  Trace --> Replay["Replay Decision"]
+  Trace --> Temporal["Temporal Workflow"]
+  Trace --> Activity["Activity"]
+  Activity --> Tool["Tool Contract Validation"]
+  Tool --> Quality["Quality Gate"]
+  Quality --> Memory["Memory Write"]
+  Quality --> Audit["Audit Event"]
+  Quality --> Metrics["Prometheus Metrics"]
+```
+
+New metrics include:
+
+- `agent_replay_run_events_total`
+- `agent_replay_quality_gates_total`
+- `agent_replay_replay_blocks_total`
+- `agent_replay_dependency_degradation_total`
+- `agent_replay_run_queue_depth`
+
+Audit events include tenant and trace identifiers where available.
+
+## Production Readiness Checklist
+
+- Run in `APP_ENV=production` with `STRICT_RUNTIME=true`.
+- Set `ALLOW_DIRECT_EXECUTOR_FALLBACK=false`.
+- Set `AUTO_APPROVE_LOCAL_WORKFLOWS=false`.
+- Confirm `/ready` shows required dependencies connected.
+- Confirm `/ask` returns durable `request_id`, `status_url`, and `stream_url`.
+- Confirm `/runs/{request_id}/events` can replay events after UI reconnect.
+- Confirm new workflow templates start as `draft`.
+- Approve templates before replay testing.
+- Confirm high-similarity but contract-mismatched prompts do not replay.
+- Confirm quality report includes evidence citations.
+- Confirm Prometheus captures replay blocks, quality gates, run events, and dependency degradation.
+- Confirm audit events include request ID, workflow ID, tenant ID, trace ID, and decision artifacts.
+
 ## Production Implementation Roadmap
 
 ```mermaid
 flowchart TD
-  P0["Prototype"] --> P1["Persistent Query Artifact Store"]
-  P1 --> P2["Async Run API + Durable Progress Events"]
-  P2 --> P3["Real Graphiti Backend"]
-  P3 --> P4["True Temporal-Only Execution"]
-  P4 --> P5["Workflow Versioning + Migration"]
-  P5 --> P6["RBAC + Tenant Isolation"]
-  P6 --> P7["Human Approval Gates"]
-  P7 --> P8["Production Observability"]
-  P8 --> P9["Enterprise Connectors"]
+  P0["Current Hardened Prototype"] --> P1["Real Graphiti Backend"]
+  P1 --> P2["Temporal Test Server + Recovery Tests"]
+  P2 --> P3["Embedding Model + Drift Monitoring"]
+  P3 --> P4["Workflow Version Migration"]
+  P4 --> P5["RBAC + Tenant Isolation"]
+  P5 --> P6["Human Approval Gates For Actions"]
+  P6 --> P7["Production Dashboards + Alerts"]
+  P7 --> P8["Enterprise System Connectors"]
 ```
 
 Recommended next steps:
 
-1. Store query artifacts in Postgres instead of in-memory state.
-2. Add async run APIs: `/runs/{request_id}`, `/runs/{request_id}/events`, cancel, retry, approve.
-3. Persist progress events and partial outputs for long-running workflows.
-4. Replace fallback graph memory with real Graphiti persistence.
-5. Replace deterministic hash embeddings with real embedding model calls.
-6. Add workflow template approval states: draft, approved, deprecated.
-7. Add tool contract validation with input/output schemas.
-8. Add human approval steps for tool actions that affect production.
-9. Add RBAC and tenant scoping.
-10. Add CI tests for replay determinism and long-running recovery.
-11. Add Temporal integration tests with a real Temporal test server.
-12. Add deployment profiles for local, staging, and production.
+1. Replace fallback graph memory with real Graphiti persistence.
+2. Replace deterministic hash embeddings with a governed embedding model and drift monitoring.
+3. Add CI-backed Temporal integration tests with a real Temporal test server.
+4. Add workflow template version migration and rollback policy.
+5. Enforce RBAC and tenant scoping across all API and SQL reads/writes.
+6. Add human approval gates for tools that perform production actions.
+7. Add dashboard JSON and alert rules for Prometheus/Grafana.
+8. Add deployment profiles for local, staging, and production.
+9. Add real MES/historian/SPC/metrology/maintenance connectors behind the tool contract layer.
 
 ## Key Design Principles
 
@@ -1260,6 +1506,9 @@ Recommended next steps:
 - **Planning path**: Generating a new workflow when no reusable template exists.
 - **Replay contract**: Structured reusable-workflow compatibility contract containing objective, evidence, tool chain, output contract, bindable params, constraints, risk tier, and tool version policy.
 - **Replay decision**: Contract-gated decision that uses similarity only for candidate retrieval.
+- **Tool contract**: Versioned input/output/evidence policy for an operational tool.
+- **Evidence citation**: Reference from a final claim or quality report back to a specific executed tool output.
+- **Quality gate**: Validation layer that marks an answer passed, warning, or blocked based on evidence grounding.
 - **Activity**: Temporal unit of work wrapping a deterministic tool call.
 - **Graph memory**: Operational entity and relationship store.
 - **Query artifact**: Per-request record of intent, decision, workflow, execution, memory, audit, and response.

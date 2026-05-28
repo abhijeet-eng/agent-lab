@@ -362,6 +362,33 @@ h1 {
   background: #dcfce7;
 }
 
+.pill.completed,
+.pill.active,
+.pill.approved {
+  color: var(--green);
+  background: #dcfce7;
+}
+
+.pill.queued,
+.pill.running,
+.pill.replay_decided,
+.pill.draft {
+  color: #0369a1;
+  background: #e0f2fe;
+}
+
+.pill.blocked,
+.pill.failed,
+.pill.deprecated {
+  color: #b91c1c;
+  background: #fee2e2;
+}
+
+.pill.cancelled {
+  color: #475569;
+  background: #e2e8f0;
+}
+
 .pill.audit {
   color: var(--violet);
   background: #ede9fe;
